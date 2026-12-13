@@ -1,0 +1,376 @@
+openapi: 3.0.3
+info:
+  title: CashCraft API
+  version: 1.0.0
+  description: HTTP API сервиса учета и аналитики личных трат (Gateway -> Auth / Ledger по gRPC)
+servers:
+  - url: http://localhost:8080
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+    AuthRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          example: user@example.com
+        password:
+          type: string
+          example: secret123
+    AuthResponse:
+      type: object
+      properties:
+        user_id:
+          type: integer
+        email:
+          type: string
+        token:
+          type: string
+    CreateBudgetRequest:
+      type: object
+      required: [category, limit]
+      properties:
+        category:
+          type: string
+          example: еда
+        limit:
+          type: number
+          example: 1000
+    BudgetResponse:
+      type: object
+      properties:
+        category:
+          type: string
+        limit:
+          type: number
+    CreateTransactionRequest:
+      type: object
+      required: [amount, category, date]
+      properties:
+        amount:
+          type: number
+          example: 450
+        category:
+          type: string
+          example: еда
+        description:
+          type: string
+          example: ланч
+        date:
+          type: string
+          example: "2026-11-01"
+    TransactionResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+        amount:
+          type: number
+        category:
+          type: string
+        description:
+          type: string
+        date:
+          type: string
+    BulkErrorResponse:
+      type: object
+      properties:
+        index:
+          type: integer
+        error:
+          type: string
+    BulkImportResponse:
+      type: object
+      properties:
+        accepted:
+          type: integer
+        rejected:
+          type: integer
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/BulkErrorResponse"
+    BudgetUsageResponse:
+      type: object
+      properties:
+        category:
+          type: string
+        spent:
+          type: number
+        limit:
+          type: number
+        percent:
+          type: number
+    ReportResponse:
+      type: object
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        by_category:
+          type: object
+          additionalProperties:
+            type: number
+        budget_usage:
+          type: array
+          items:
+            $ref: "#/components/schemas/BudgetUsageResponse"
+        total:
+          type: number
+paths:
+  /ping:
+    get:
+      summary: Проверка доступности Gateway
+      responses:
+        "200":
+          description: pong
+  /ready:
+    get:
+      summary: Проверка готовности Gateway и зависимых сервисов
+      responses:
+        "200":
+          description: ready
+        "503":
+          description: Сервис не готов
+  /api/auth/register:
+    post:
+      summary: Регистрация пользователя и выдача JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthRequest"
+      responses:
+        "201":
+          description: Пользователь создан
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          description: Ошибка валидации
+        "409":
+          description: Email уже зарегистрирован
+  /api/auth/login:
+    post:
+      summary: Вход пользователя и получение JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthRequest"
+      responses:
+        "200":
+          description: Успешный вход
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "401":
+          description: Неверный email или пароль
+  /api/budgets:
+    get:
+      summary: Список бюджетов
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Массив бюджетов
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/BudgetResponse"
+        "401":
+          description: Нет авторизации
+    post:
+      summary: Создать или обновить бюджет по категории
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateBudgetRequest"
+      responses:
+        "201":
+          description: Бюджет сохранен
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BudgetResponse"
+        "400":
+          description: Невалидные данные
+        "401":
+          description: Нет авторизации
+  /api/transactions:
+    get:
+      summary: Список транзакций
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Массив транзакций
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TransactionResponse"
+        "401":
+          description: Нет авторизации
+    post:
+      summary: Добавить транзакцию с проверкой бюджета
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTransactionRequest"
+      responses:
+        "201":
+          description: Транзакция создана
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionResponse"
+        "400":
+          description: Невалидные данные
+        "401":
+          description: Нет авторизации
+        "409":
+          description: Превышен лимит бюджета
+  /api/transactions/bulk:
+    post:
+      summary: Пакетный импорт транзакций (worker-pool)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: workers
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 4
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: "#/components/schemas/CreateTransactionRequest"
+      responses:
+        "200":
+          description: Сводка импорта
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkImportResponse"
+        "400":
+          description: Невалидный запрос
+        "401":
+          description: Нет авторизации
+        "504":
+          description: Превышен таймаут запроса
+  /api/transactions/import.csv:
+    post:
+      summary: Импорт транзакций из CSV (текст CSV или multipart file)
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: workers
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 4
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema:
+              type: string
+              example: |
+                amount,category,description,date
+                450,еда,ланч,2026-11-01
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Сводка импорта CSV
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BulkImportResponse"
+        "400":
+          description: Невалидный CSV
+        "401":
+          description: Нет авторизации
+  /api/transactions/export.csv:
+    get:
+      summary: Экспорт всех транзакций в CSV
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: CSV-файл с транзакциями
+          content:
+            text/csv:
+              schema:
+                type: string
+        "401":
+          description: Нет авторизации
+  /api/reports/summary:
+    get:
+      summary: Сводный отчет по расходам и выполнению бюджета за период
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+            example: "2026-11-01"
+        - name: to
+          in: query
+          required: true
+          schema:
+            type: string
+            example: "2026-11-30"
+      responses:
+        "200":
+          description: Сводный отчет
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReportResponse"
+        "400":
+          description: Неправильные даты
+        "401":
+          description: Нет авторизации
+        "504":
+          description: Превышен таймаут запроса
