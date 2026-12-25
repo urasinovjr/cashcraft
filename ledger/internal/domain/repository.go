@@ -16,7 +16,10 @@ type ExpenseRepository interface {
 	SumByCategoryPeriod(ctx context.Context, category, from, to string) (float64, error)
 }
 
-type ReportCache interface {
-	Get(ctx context.Context, key string) (ReportSummary, bool)
-	Set(ctx context.Context, key string, report ReportSummary)
+type Cache interface {
+	GetReport(ctx context.Context, key string) (ReportSummary, bool)
+	SetReport(ctx context.Context, key string, report ReportSummary)
+	GetBudgets(ctx context.Context, key string) ([]Budget, bool)
+	SetBudgets(ctx context.Context, key string, budgets []Budget)
+	Delete(ctx context.Context, key string)
 }

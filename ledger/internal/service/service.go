@@ -23,14 +23,16 @@ type Service interface {
 	BulkImport(ctx context.Context, txs []domain.Transaction, workers int) (domain.BulkResult, error)
 }
 
+const budgetsCacheKey = "budgets:all"
+
 type LedgerService struct {
 	budgets  domain.BudgetRepository
 	expenses domain.ExpenseRepository
-	cache    domain.ReportCache
+	cache    domain.Cache
 	txMu     sync.Mutex
 }
 
-func New(budgets domain.BudgetRepository, expenses domain.ExpenseRepository, cache domain.ReportCache) *LedgerService {
+func New(budgets domain.BudgetRepository, expenses domain.ExpenseRepository, cache domain.Cache) *LedgerService {
 	return &LedgerService{
 		budgets:  budgets,
 		expenses: expenses,
@@ -43,11 +45,33 @@ func (s *LedgerService) SetBudget(ctx context.Context, b domain.Budget) error {
 	if err != nil {
 		return err
 	}
-	return s.budgets.Upsert(ctx, b)
+	err = s.budgets.Upsert(ctx, b)
+	if err != nil {
+		return err
+	}
+	if s.cache != nil {
+		s.cache.Delete(ctx, budgetsCacheKey)
+	}
+	return nil
 }
 
 func (s *LedgerService) ListBudgets(ctx context.Context) ([]domain.Budget, error) {
-	return s.budgets.List(ctx)
+	if s.cache != nil {
+		budgets, ok := s.cache.GetBudgets(ctx, budgetsCacheKey)
+		if ok {
+			return budgets, nil
+		}
+	}
+
+	budgets, err := s.budgets.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.cache != nil {
+		s.cache.SetBudgets(ctx, budgetsCacheKey, budgets)
+	}
+	return budgets, nil
 }
 
 func (s *LedgerService) LoadBudgets(ctx context.Context, r io.Reader) error {
@@ -119,7 +143,7 @@ func (s *LedgerService) GetReportSummary(ctx context.Context, from, to string) (
 
 	key := "report:summary:" + from + ":" + to
 	if s.cache != nil {
-		report, ok := s.cache.Get(ctx, key)
+		report, ok := s.cache.GetReport(ctx, key)
 		if ok {
 			return report, nil
 		}
@@ -231,7 +255,7 @@ func (s *LedgerService) GetReportSummary(ctx context.Context, from, to string) (
 	}
 
 	if s.cache != nil {
-		s.cache.Set(ctx, key, report)
+		s.cache.SetReport(ctx, key, report)
 	}
 	return report, nil
 }

@@ -56,7 +56,7 @@ func New(ctx context.Context) (service.Service, func(), error) {
 	log.Println("Подключились к PostgreSQL")
 
 	var rdb *redis.Client
-	var reportCache domain.ReportCache
+	var cache domain.Cache
 
 	dbNumber, err := strconv.Atoi(getEnv("REDIS_DB", "0"))
 	if err != nil {
@@ -74,13 +74,13 @@ func New(ctx context.Context) (service.Service, func(), error) {
 		} else {
 			log.Println("Подключились к Redis")
 			rdb = client
-			reportCache = redisrepo.NewReportCache(rdb, 30*time.Second)
+			cache = redisrepo.NewCache(rdb, 30*time.Second, 20*time.Second)
 		}
 	}
 
 	budgetRepo := pg.NewBudgetRepo(db)
 	expenseRepo := pg.NewExpenseRepo(db)
-	svc := service.New(budgetRepo, expenseRepo, reportCache)
+	svc := service.New(budgetRepo, expenseRepo, cache)
 
 	closeFn := func() {
 		db.Close()

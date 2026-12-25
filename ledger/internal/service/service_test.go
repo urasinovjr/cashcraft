@@ -10,8 +10,9 @@ import (
 )
 
 type memBudgetRepo struct {
-	mu    sync.Mutex
-	items map[string]domain.Budget
+	mu        sync.Mutex
+	items     map[string]domain.Budget
+	listCalls int
 }
 
 func newMemBudgetRepo() *memBudgetRepo {
@@ -35,6 +36,7 @@ func (r *memBudgetRepo) GetByCategory(ctx context.Context, category string) (dom
 func (r *memBudgetRepo) List(ctx context.Context) ([]domain.Budget, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.listCalls++
 	result := []domain.Budget{}
 	for _, b := range r.items {
 		result = append(result, b)
@@ -43,9 +45,10 @@ func (r *memBudgetRepo) List(ctx context.Context) ([]domain.Budget, error) {
 }
 
 type memExpenseRepo struct {
-	mu    sync.Mutex
-	items []domain.Transaction
-	delay time.Duration
+	mu           sync.Mutex
+	items        []domain.Transaction
+	delay        time.Duration
+	listCatCalls int
 }
 
 func (r *memExpenseRepo) Create(ctx context.Context, tx domain.Transaction) (domain.Transaction, error) {
@@ -94,6 +97,7 @@ func (r *memExpenseRepo) ListCategories(ctx context.Context, from, to string) ([
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.listCatCalls++
 	seen := map[string]bool{}
 	categories := []string{}
 	for _, t := range r.items {
@@ -258,5 +262,152 @@ func TestBulkImportTimeout(t *testing.T) {
 	}
 	if res.Accepted+res.Rejected >= len(batch) {
 		t.Errorf("ожидался частичный результат, а обработались все: %+v", res)
+	}
+}
+
+type memCache struct {
+	mu      sync.Mutex
+	reports map[string]domain.ReportSummary
+	budgets map[string][]domain.Budget
+	hits    int
+	misses  int
+	deletes int
+}
+
+func newMemCache() *memCache {
+	return &memCache{
+		reports: map[string]domain.ReportSummary{},
+		budgets: map[string][]domain.Budget{},
+	}
+}
+
+func (c *memCache) GetReport(ctx context.Context, key string) (domain.ReportSummary, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	report, ok := c.reports[key]
+	if !ok {
+		c.misses++
+		return domain.ReportSummary{}, false
+	}
+	c.hits++
+	return report, true
+}
+
+func (c *memCache) SetReport(ctx context.Context, key string, report domain.ReportSummary) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reports[key] = report
+}
+
+func (c *memCache) GetBudgets(ctx context.Context, key string) ([]domain.Budget, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	list, ok := c.budgets[key]
+	if !ok {
+		c.misses++
+		return nil, false
+	}
+	c.hits++
+	result := make([]domain.Budget, len(list))
+	copy(result, list)
+	return result, true
+}
+
+func (c *memCache) SetBudgets(ctx context.Context, key string, budgets []domain.Budget) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	result := make([]domain.Budget, len(budgets))
+	copy(result, budgets)
+	c.budgets[key] = result
+}
+
+func (c *memCache) Delete(ctx context.Context, key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.budgets, key)
+	delete(c.reports, key)
+	c.deletes++
+}
+
+func TestListBudgetsCache(t *testing.T) {
+	ctx := context.Background()
+	budgetRepo := newMemBudgetRepo()
+	cache := newMemCache()
+	svc := New(budgetRepo, &memExpenseRepo{}, cache)
+
+	err := svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 5000})
+	if err != nil {
+		t.Fatalf("не получилось поставить бюджет: %v", err)
+	}
+
+	first, err := svc.ListBudgets(ctx)
+	if err != nil {
+		t.Fatalf("не получилось получить бюджеты: %v", err)
+	}
+	if len(first) != 1 {
+		t.Fatalf("ожидался 1 бюджет, получили %d", len(first))
+	}
+	if cache.misses != 1 || cache.hits != 0 || budgetRepo.listCalls != 1 {
+		t.Errorf("первый вызов должен быть cache miss: misses=%d hits=%d db=%d", cache.misses, cache.hits, budgetRepo.listCalls)
+	}
+
+	second, err := svc.ListBudgets(ctx)
+	if err != nil {
+		t.Fatalf("не получилось получить бюджеты из кеша: %v", err)
+	}
+	if len(second) != 1 {
+		t.Fatalf("ожидался 1 бюджет из кеша, получили %d", len(second))
+	}
+	if cache.hits != 1 || budgetRepo.listCalls != 1 {
+		t.Errorf("второй вызов должен быть cache hit без обращения к базе: hits=%d db=%d", cache.hits, budgetRepo.listCalls)
+	}
+
+	err = svc.SetBudget(ctx, domain.Budget{Category: "транспорт", Limit: 2000})
+	if err != nil {
+		t.Fatalf("не получилось добавить второй бюджет: %v", err)
+	}
+
+	third, err := svc.ListBudgets(ctx)
+	if err != nil {
+		t.Fatalf("не получилось получить обновленные бюджеты: %v", err)
+	}
+	if len(third) != 2 {
+		t.Fatalf("после сброса кеша ожидалось 2 бюджета, получили %d", len(third))
+	}
+	if budgetRepo.listCalls != 2 || cache.misses != 2 {
+		t.Errorf("после SetBudget кеш должен был сброситься: misses=%d db=%d", cache.misses, budgetRepo.listCalls)
+	}
+}
+
+func TestGetReportSummaryCache(t *testing.T) {
+	ctx := context.Background()
+	budgetRepo := newMemBudgetRepo()
+	expenseRepo := &memExpenseRepo{}
+	cache := newMemCache()
+	svc := New(budgetRepo, expenseRepo, cache)
+
+	svc.SetBudget(ctx, domain.Budget{Category: "еда", Limit: 1000})
+	svc.AddTransaction(ctx, domain.Transaction{Amount: 400, Category: "еда", Date: "2026-11-05"})
+
+	first, err := svc.GetReportSummary(ctx, "2026-11-01", "2026-11-30")
+	if err != nil {
+		t.Fatalf("не получилось собрать отчет: %v", err)
+	}
+	if first.Total != 400 {
+		t.Errorf("ожидалась сумма 400, получили %.2f", first.Total)
+	}
+	if cache.misses != 1 || cache.hits != 0 || expenseRepo.listCatCalls != 1 {
+		t.Errorf("первый отчет должен быть cache miss: misses=%d hits=%d db=%d", cache.misses, cache.hits, expenseRepo.listCatCalls)
+	}
+
+	second, err := svc.GetReportSummary(ctx, "2026-11-01", "2026-11-30")
+	if err != nil {
+		t.Fatalf("не получилось получить отчет из кеша: %v", err)
+	}
+	if second.Total != 400 {
+		t.Errorf("ожидалась сумма 400 из кеша, получили %.2f", second.Total)
+	}
+	if cache.hits != 1 || expenseRepo.listCatCalls != 1 {
+		t.Errorf("второй отчет должен быть cache hit без обращения к базе: hits=%d db=%d", cache.hits, expenseRepo.listCatCalls)
 	}
 }

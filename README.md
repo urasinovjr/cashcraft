@@ -1,8 +1,10 @@
 # CashCraft
 
+Проект выполнил Даниил Урасинов.
+
 Учет личных трат и бюджетов на Go. В `docker-compose.yml` описаны пять контейнеров, это `db`, `redis`, `auth`, `ledger` и `gateway`.
 
-Все запросы приходят на `gateway` на порт 8080. Он проверяет JWT в `auth` и вызывает `ledger` по gRPC, контракты лежат в папке `proto`. В PostgreSQL хранятся таблицы `users`, `budgets` и `expenses`, отчеты по периоду кешируются в Redis на 30 секунд.
+Все запросы приходят на `gateway` на порт 8080. Он проверяет JWT в `auth` и вызывает `ledger` по gRPC, контракты лежат в папке `proto`. В PostgreSQL хранятся таблицы `users`, `budgets` и `expenses`. В Redis кешируются отчеты по периоду на 30 секунд по ключу `report:summary:<from>:<to>` и список бюджетов на 20 секунд по ключу `budgets:all`, при обновлении бюджета ключ `budgets:all` удаляется.
 
 ## Запуск
 
@@ -15,6 +17,8 @@ POSTGRES_DB=cashapp
 POSTGRES_PORT=5432
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/cashapp?sslmode=disable
 REDIS_ADDR=redis:6379
+REDIS_DB=0
+REDIS_PASSWORD=
 JWT_SECRET=change-me-in-production-super-secret
 JWT_TTL=24h
 AUTH_PORT=50052
@@ -51,13 +55,16 @@ TOKEN=$(curl -s -X POST http://localhost:8080/api/auth/register \
   -d '{"email":"student@example.com","password":"secret123"}' | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 ```
 
-Для повторного входа есть `/api/auth/login`. Ставим бюджет, добавляем трату, а еще 700 на еду в лимит не влезут и вернут 409.
+Для повторного входа есть `/api/auth/login`. Ставим бюджет, проверяем список бюджетов и добавляем трату. Два `GET /api/budgets` подряд дают `cache miss` и `cache hit` по ключу `budgets:all`, а новый `POST /api/budgets` сбрасывает кеш. Еще 700 на еду в лимит не влезут и вернут 409.
 
 ```bash
 curl -X POST http://localhost:8080/api/budgets \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"category":"еда","limit":1000}'
+
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:8080/api/budgets
 
 curl -X POST http://localhost:8080/api/transactions \
   -H "Authorization: Bearer $TOKEN" \
